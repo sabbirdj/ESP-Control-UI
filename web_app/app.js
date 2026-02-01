@@ -36,6 +36,8 @@ const RAWHID_USAGE = 0x0200;
 
 // ==================== State ====================
 let hidDevice = null;
+let serialPort = null;
+let serialReader = null;
 let outputReportId = 0;
 let currentProfileId = 0;
 
@@ -89,70 +91,133 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
-    // Check WebHID support
-    if (!('hid' in navigator)) {
-        showToast('WebHID not supported! Use Chrome/Edge.', 'error');
+    // Check Support
+    if (!('hid' in navigator) && !('serial' in navigator)) {
+        showToast('Your browser supports neither WebHID nor Web Serial.', 'error');
         document.getElementById('connectBtn').disabled = true;
+    } else if (!('hid' in navigator)) {
+        console.log('WebHID not supported, defaulting to Web Serial.');
     }
 });
 
 // ==================== WebHID Connection ====================
+// ==================== Connection Logic ====================
 async function connectDevice() {
-    try {
-        const devices = await navigator.hid.requestDevice({
-            filters: [
-                { vendorId: 0x2341, productId: 0x8036 }, // Leonardo Beetle
-                { vendorId: 0x2341, productId: 0x8037 },
-                { vendorId: 0x2341 },
-                { usagePage: RAWHID_USAGE_PAGE }
-            ]
-        });
+    // Priority: HID -> Serial
+    // If HID is supported, try it. If it fails or user cancels, maybe try Serial?
+    // Use a simple heuristic: If HID is supported, prefer it. If not, force Serial.
 
-        if (devices.length === 0) {
-            showToast('No device selected', 'error');
-            return;
-        }
-
-        hidDevice = devices[0];
-
-        if (!hidDevice.opened) {
-            await hidDevice.open();
-        }
-
-        // Find RawHID Interface
-        let foundRawHID = false;
-        for (const collection of hidDevice.collections) {
-            // log(`Checking Collection: UsagePage=0x${collection.usagePage.toString(16)}`);
-            if (collection.usagePage === 0xFF00) {
-                if (collection.outputReports && collection.outputReports.length > 0) {
-                    outputReportId = collection.outputReports[0].reportId;
-                    log(`Found RawHID: Page=0x${collection.usagePage.toString(16)}, ReportID=${outputReportId}`);
-                    foundRawHID = true;
-                } else {
-                    outputReportId = 0;
-                    log(`Found RawHID: Page=0x${collection.usagePage.toString(16)}, ReportID=0 (Default)`);
-                    foundRawHID = true;
-                }
-                break; // Found it, stop searching
+    if ('hid' in navigator) {
+        try {
+            await connectHID();
+        } catch (e) {
+            console.log('HID Connection cancelled or failed', e);
+            // Optional: Ask user if they want to try Serial? 
+            // For now, let's keep them separate or just fail.
+            // Actually, let's look for Serial if HID failed? No, explicit is better.
+            if (confirm("HID Connection failed. Try Web Serial (Android compatibility)?")) {
+                await connectSerial();
             }
         }
+    } else if ('serial' in navigator) {
+        await connectSerial();
+    }
+}
 
-        if (!foundRawHID) outputReportId = 0;
+async function connectHID() {
+    const devices = await navigator.hid.requestDevice({
+        filters: [
+            { vendorId: 0x2341, productId: 0x8036 }, // Leonardo Beetle
+            { vendorId: 0x2341, productId: 0x8037 },
+            { vendorId: 0x2341 },
+            { usagePage: RAWHID_USAGE_PAGE }
+        ]
+    });
 
-        hidDevice.addEventListener('inputreport', handleInputReport);
+    if (devices.length === 0) return;
+
+    hidDevice = devices[0];
+    if (!hidDevice.opened) await hidDevice.open();
+
+    // Find RawHID Interface
+    let foundRawHID = false;
+    for (const collection of hidDevice.collections) {
+        if (collection.usagePage === 0xFF00) {
+            outputReportId = collection.outputReports?.[0]?.reportId || 0;
+            foundRawHID = true;
+            break;
+        }
+    }
+    if (!foundRawHID) outputReportId = 0;
+
+    hidDevice.addEventListener('inputreport', handleInputReport);
+    updateConnectionStatus(true);
+    showToast('Device connected (HID)!', 'success');
+
+    setTimeout(initDevice, 1000);
+}
+
+async function connectSerial() {
+    try {
+        const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2341 }] });
+        await port.open({ baudRate: 115200 });
+
+        serialPort = port;
+        readSerialLoop(); // Start reading
+
         updateConnectionStatus(true);
-        showToast('Device connected!', 'success');
+        showToast('Device connected (Serial)!', 'success');
+        setTimeout(initDevice, 1000);
 
-        // Ping and Refresh Default Profile
-        // Increased delay to 1000ms to ensure device is ready on Windows
-        setTimeout(async () => {
-            log('Sending PING...');
-            await sendReport([CMD_PING]);
-            setTimeout(() => switchProfile(0), 500); // Wait longer between Ping and Switch
-        }, 1000);
+    } catch (e) {
+        showToast('Serial Connection failed: ' + e.message, 'error');
+    }
+}
 
-    } catch (error) {
-        showToast('Connection failed: ' + error.message, 'error');
+async function initDevice() {
+    log('Sending PING...');
+    await sendReport([CMD_PING]);
+    setTimeout(() => switchProfile(0), 500);
+}
+
+async function readSerialLoop() {
+    while (serialPort && serialPort.readable) {
+        const reader = serialPort.readable.getReader();
+        serialReader = reader;
+        try {
+            while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (value) {
+                    // Serial data stream is unstructured. 
+                    // We need to parse 64-byte chunks or identify commands.
+                    // IMPORTANT: The device sends 64-byte responses. 
+                    // But we might receive partial chunks.
+                    // Improved logic: Buffer data until we have 64 bytes.
+                    handleSerialData(value);
+                }
+            }
+        } catch (e) {
+            console.error(e);
+        } finally {
+            reader.releaseLock();
+        }
+    }
+}
+
+let serialBuffer = new Uint8Array(0);
+function handleSerialData(chunk) {
+    // Append chunk to buffer
+    const newBuffer = new Uint8Array(serialBuffer.length + chunk.length);
+    newBuffer.set(serialBuffer);
+    newBuffer.set(chunk, serialBuffer.length);
+    serialBuffer = newBuffer;
+
+    // Process while we have at least 64 bytes
+    while (serialBuffer.length >= 64) {
+        const packet = serialBuffer.slice(0, 64);
+        serialBuffer = serialBuffer.slice(64);
+        handleInputReport({ data: { buffer: packet.buffer } }); // Stub event to reuse handler
     }
 }
 
@@ -162,33 +227,48 @@ async function disconnectDevice() {
         await hidDevice.close();
         hidDevice = null;
     }
+    if (serialPort) {
+        if (serialReader) await serialReader.cancel();
+        await serialPort.close();
+        serialPort = null;
+    }
     updateConnectionStatus(false);
     showToast('Device disconnected', 'success');
 }
 
-// ==================== HID Communication ====================
+// ==================== HID/Serial Communication ====================
 async function sendReport(data) {
-    if (!hidDevice || !hidDevice.opened) return false;
-
     const report = new Uint8Array(REPORT_SIZE);
     report.fill(0);
     for (let i = 0; i < data.length && i < REPORT_SIZE; i++) {
         report[i] = typeof data[i] === 'number' ? data[i] : 0;
     }
 
-    try {
-        await hidDevice.sendReport(outputReportId, report);
+    // WEB SERIAL SEND
+    if (serialPort && serialPort.writable) {
+        const writer = serialPort.writable.getWriter();
+        await writer.write(report);
+        writer.releaseLock();
         return true;
-    } catch (error) {
-        log(`SendReport(Cmd ${data[0]}) Failed: ${error.message}`);
+    }
+
+    // HID SEND
+    if (hidDevice && hidDevice.opened) {
         try {
-            await hidDevice.sendFeatureReport(0, report);
+            await hidDevice.sendReport(outputReportId, report);
             return true;
-        } catch (featureError) {
-            log(`Feature Failed: ${featureError.message}`);
-            return false;
+        } catch (error) {
+            log(`SendReport(Cmd ${data[0]}) Failed: ${error.message}`);
+            try {
+                await hidDevice.sendFeatureReport(0, report);
+                return true;
+            } catch (featureError) {
+                log(`Feature Failed: ${featureError.message}`);
+                return false;
+            }
         }
     }
+    return false;
 }
 
 function handleInputReport(event) {
